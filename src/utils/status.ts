@@ -4,8 +4,10 @@ import {
   writeFileSync,
   unlinkSync,
   statSync,
+  readdirSync,
 } from "fs";
 import { execSync } from "child_process";
+import { homedir } from "os";
 import { join } from "path";
 import {
   LogEntry,
@@ -16,6 +18,69 @@ import {
   writeJsonLog,
 } from "./logger";
 import { recordExecution } from "./stats";
+
+/**
+ * A detached DSH child outlives the Raycast command process, so nothing writes
+ * its terminal event once Raycast is reclaimed. A dead process is only
+ * trusted as "finished" after this grace period, which skips the window
+ * between process exit and the adapter's own completed/failed write.
+ */
+const DSH_DEAD_SETTLE_SECONDS = 60;
+
+/**
+ * Raycast 扩展继承的 PATH 通常只有 `/usr/bin:/bin`，而 zstd 解码器多装在
+ * Homebrew 前缀下。这里按常见位置显式定位，避免回查在真实界面里静默失效。
+ * @returns 可用的 zstd 解码器绝对路径，找不到时返回 undefined。
+ */
+function findZstdDecoder(): string | undefined {
+  const candidates = [
+    "/opt/homebrew/bin/zstdcat",
+    "/usr/local/bin/zstdcat",
+    "/opt/homebrew/bin/zstd",
+    "/usr/local/bin/zstd",
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
+/**
+ * 会话日志的权威结束原因。适配器进程被回收后不再写结束事件，此时只能
+ * 回读 DSH 落盘的 turn/end 来区分"真失败"与"其实已跑完"。
+ * @param sessionId - DSH 会话标识。
+ * @returns `completed` / `aborted` / `error`；读不到时返回 undefined。
+ */
+function readDshSessionOutcome(
+  sessionId: string | undefined,
+): "completed" | "aborted" | "error" | undefined {
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return undefined;
+  const home = process.env.DSH_HOME || join(homedir(), ".dsh");
+  const root = join(home, "sessions");
+  let project: string;
+  try {
+    project = readdirSync(root).find((name) =>
+      existsSync(join(root, name, sessionId)),
+    );
+  } catch {
+    return undefined;
+  }
+  if (project === undefined) return undefined;
+  const log = join(root, project, sessionId, "session.v4.jsonl.zstd");
+  if (!existsSync(log)) return undefined;
+  try {
+    // The session log is zstd-framed; Raycast ships no zstd module, so shell
+    // out to the system decoder and read only the last turn/end.
+    const decoder = findZstdDecoder();
+    if (decoder === undefined) return undefined;
+    const text = execSync(
+      `${JSON.stringify(decoder)} -dc ${JSON.stringify(log)} 2>/dev/null | tail -c 400000`,
+      { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+    );
+    const outcomes = [...text.matchAll(/"type":"turn\/end"[^\n]*?"kind":"(completed|aborted|error)"/g)];
+    const last = outcomes[outcomes.length - 1];
+    return last ? (last[1] as "completed" | "aborted" | "error") : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * 检查指定 PID 的进程是否真实存活
@@ -400,9 +465,30 @@ function extractRunInfo(runId: string, logs: LogEntry[]): RunInfo | null {
     exitCode = failedEvent.exitCode;
     duration = failedEvent.duration;
   } else if (isDsh) {
-    // DSH terminal truth is the adapter's completed/failed event. A dead PID
-    // alone may be a poll between process exit and that event being written.
-    status = "running";
+    // DSH 的权威结束信号是适配器写入的 completed/failed 事件，但子进程
+    // 已改为 detached：Raycast 命令进程被回收后不会再有人写结束事件，
+    // 仅凭"没有事件"会把任务永久留在运行中。因此进程已死且已持续一小段
+    // 时间（避开退出与落盘之间的竞态）时，按中断结算。
+    if (pid && !isProcessAlive(pid)) {
+      const ageSec = (Date.now() - startTime.getTime()) / 1000;
+      if (ageSec > DSH_DEAD_SETTLE_SECONDS) {
+        // 进程死了不等于任务失败：detached 子进程可能已经跑完，只是没人
+        // 回写结束事件。先读会话日志的权威结果，读不到才按中断处理。
+        const outcome = readDshSessionOutcome(sessionEvent?.sessionId);
+        duration = ageSec;
+        endTime = new Date();
+        if (outcome === "completed") {
+          status = "completed";
+        } else {
+          status = "failed";
+          exitCode = exitCode ?? 1;
+        }
+      } else {
+        status = "running";
+      }
+    } else {
+      status = "running";
+    }
   } else {
     // 没有日志事件时，使用深度PID检测
     if (pid) {

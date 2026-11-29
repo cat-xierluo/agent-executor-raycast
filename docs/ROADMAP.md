@@ -158,6 +158,7 @@
 | DSH 无头会话实时归组           | 用 `dsh-session-adopt` 让外部 headless 会话免重启出现并自动归入对应 Workspace   | 🔴 高  | ✅   | 2026-11-18 |
 | DSH 无人值守任务不再被打断      | 子进程独立进程组 + 文件型输出，Raycast 回收不再杀任务；中断后自动续跑一次        | 🔴 高  | ✅   | 2026-11-27 |
 | DSH 技能调用提示词精简          | 只给技能目录路径，不再注入 SKILL.md 全文；同时避免误读技能备份目录                | 🟡 中  | ✅   | 2026-11-28 |
+| DSH 运行中状态不再永久挂起        | 进程已死即结算，并回读会话日志判定真实成功/失败                                | 🔴 高  | ✅   | 2026-11-29 |
 
 ### 已完成专项
 
@@ -247,6 +248,23 @@
 - 附带修掉的隐患：`skills-copy-backup-20261115/video-compressor/` 与正式 `skills/video-compressor/` 内容不同（`SKILL.md` 12189 vs 11165 字节，`compress.py` 14841 vs 13904 字节）；模型自行 glob 时曾命中备份目录。指明目录后已不复现。
 - 遗留边界：技能若被移出该目录则提示词会指向失效路径；工作区内若存在同名技能副本，仍以扩展选中的 `skillFile` 为准。
 - Lint：`npm run lint` 仍因既有 `select-profile.tsx`、`devonthink.ts` 格式问题失败并保留 19 条既有警告；DSH 新增文件在修复 `prefer-const` 后无 lint error。
+
+#### DSH-06：DSH 运行中状态不再永久挂起（2026-11-29）
+
+- 来源：用户截图指出状态页「运行中 (4)」长期不结束，多个任务挂 21–35 小时。
+- 状态：✅ 已完成；实施 owner：本会话 Codex，独立工作树 `agent-executor-dsh-status`（主目录保持不动）。
+- 范围：只改状态判定与新增回归；未改执行流程、模型配置与技能内容。
+- 根因：DSH 子进程改为独立进程组后，Raycast 命令进程被回收时不再有人写结束事件；而状态页对 DSH 后端完全跳过 PID 检测（当时为避开"进程刚退出、事件还没写入"的竞态），于是任务永久留在运行中。
+- 验收清单：
+  - [x] 核实 4 条卡住的 run：2 个进程为 `<defunct>` 僵尸、2 个已消失，对应 DSH 会话实际为 `completed`/`aborted`。
+  - [x] `isProcessAlive` 判定本身正确（4 个 PID 全部返回 false），问题在调用方跳过检测。
+  - [x] DSH 恢复 PID 检测，以「进程已死 + 超过 60 秒宽限期」结算，避开竞态。
+  - [x] 结算前回读会话日志的 `turn/end` 权威结果：实际跑完的标「成功」，其余标「失败」。
+  - [x] zstd 解码器按绝对路径定位——Raycast 扩展 PATH 只有 `/usr/bin:/bin`，直接调用 `zstdcat` 会静默失效（第一版修复在 shell 通过、界面仍显示失败的原因）。
+  - [x] 界面实测：运行中 4 → 0，已完成 (2)、失败 (2)，与真实会话结果一致。
+  - [x] 新增 `scripts/test-dsh-status.cjs`：已死的 detached 子进程必须结算、活着的必须保持运行。
+  - [x] `node scripts/test-deepseek.cjs`、`test-dsh-status.cjs`、`test-hermes-execution.cjs`、`test-hermes-model.cjs`、`npm run typescript` 通过。
+- 遗留边界：结算依赖会话日志存在且可解码；日志缺失时按失败处理。会话被归档后回查同样失效。
 - UI：主目录版本重载后显示 `Agent Executor · DeepSeek Harness`，DSH 技能扫描为 39 项；在 Raycast 内选择“自由指令”实际执行成功，状态页显示成功、11 秒、PID 2331、退出码 0 与完整 Session ID。
 - 边界：外部 headless 进程不会实时推送进度到已连接 Desktop；需刷新/重连后在相同工作区查看。`dsh://open` 只能聚焦 Desktop，不能直达指定会话。可视化 Terminal 模式不支持 DSH。
 - 交付状态：候选 `86d5ca2`/`c53a1c5` 已按窄采用流程进入 main（`b8c3827`，超时声明修复 `24de049`）；主目录原有未提交技能改动保持原样。主目录实测 `RAYCAST_UI_DSH_OK` 成功（session `session-43bddca5-0655-4792-99e6-1090765e1244`，11 秒，exit 0），状态页可见 Session ID、退出码和复制动作。
